@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+SDF*.md
+*.ofocus-backup
+*.sqlite*
+*.jsonl
+config.json
+mcp-servers.json
+macremote-*.json

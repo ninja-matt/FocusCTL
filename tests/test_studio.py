@@ -1,0 +1,147 @@
+"""Exercise the generated JavaScript and the installer without touching OmniFocus."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from ofctl.omni_scripts import build_omni_automation_script
+
+
+class StudioTests(unittest.TestCase):
+    def run_js(self, setup, **payload):
+        script = setup + "\n" + build_omni_automation_script(payload)
+        return json.loads(subprocess.check_output(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-"], text=True, input=script
+        ))
+
+    def test_point_reads_without_database_globals(self):
+        data = self.run_js('var app = {name:"OmniFocus", userVersion:{versionString:"4.10.3"},'
+                           'buildVersion:{versionString:"190.4"}};', op="probe")
+        self.assertEqual(data["appVersion"], "4.10.3")
+        self.assertEqual(data["buildVersion"], "190.4")
+        self.assertTrue(all(v is None for v in data["counts"].values()))
+        missing = self.run_js("var Task = {byIdentifier:function(){return null;}};", op="show", id="missing")
+        self.assertEqual(missing["error"], "not_found")
+
+    def test_stats_traverses_tasks_once_and_stops_at_limit(self):
+        setup = """
+        var flattenedProjects=[], flattenedTags=[], inbox=[], flattenedFolders=[], Perspective={};
+        var flattenedTasks={forEach:function(visit) {
+          if(this.used) throw Error('second pass');
+          this.used=true; visit({completed:true}); visit({completed:true});
+        },get length(){throw Error('task prescan');}};
+        """
+        self.assertEqual(self.run_js(setup, op="stats")["tasks"]["total"], 2)
+        self.assertEqual(self.run_js(setup, op="stats", limits={"maxDbTasks": 1})["error"], "limit_exceeded")
+
+    def test_staged_upgrade_and_pinned_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            root = home / "Library/Application Support/OFCTL"
+            current = root / "current"
+            stub = home / "fake-osascript"
+            stub.write_text("#!/bin/sh\ncat >/dev/null\necho '{\"ok\":true,\"appName\":\"OmniFocus\","
+                            "\"appVersion\":\"4.10.3\",\"buildVersion\":\"190.4\"}'\n")
+            stub.chmod(0o700)
+            env = dict(HOME=str(home), PATH="/usr/bin:/bin", OFCTL_PYTHON=sys.executable,
+                       OFCTL_OSASCRIPT_PATH=str(stub), OFCTL_APP_PATH=str(home))
+
+            def run(*args, fails=False):
+                script = "uninstall.sh" if args in (("--rollback",), ("--uninstall",)) else "install.sh"
+                result = subprocess.run(["bash", str(Path(__file__).resolve().parents[1] / "scripts" / script), *args],
+                                        env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode != 0, fails, result.stderr)
+
+            run()
+            first = current.readlink()
+            run("--rollback", fails=True)
+            run("--mark-stable", first.name)
+            self.assertFalse((root / "journal.sqlite").exists())
+            (root / "journal.sqlite").write_bytes(b"untouched")
+            with (home / ".config/ofctl/release.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                run(fails=True)
+                run("--uninstall", fails=True)
+            env["OFCTL_OSASCRIPT_PATH"] = "/usr/bin/false"
+            run(fails=True)
+            self.assertEqual(current.readlink(), first)
+            env["OFCTL_OSASCRIPT_PATH"] = str(stub)
+            run()
+            self.assertNotEqual(current.readlink(), first)
+            run("--mark-stable", first.name, fails=True)
+            env["OFCTL_OSASCRIPT_PATH"] = "/usr/bin/false"
+            for _ in range(2):
+                run("--rollback")
+                self.assertEqual(current.readlink(), first)
+            run("--uninstall")
+            self.assertFalse((root / "stable").is_symlink())
+            self.assertEqual((root / "journal.sqlite").read_bytes(), b"untouched")
+
+    def test_over_limit_catalog_returns_no_partial_data(self):
+        data = self.run_js("var flattenedFolders=[{}, {}];", op="folders", limits={"maxReturned": 1})
+        self.assertEqual(data["error"], "limit_exceeded")
+        self.assertNotIn("folders", data)
+
+    def test_native_actions_against_in_memory_collections(self):
+        setup = """
+        var rows={}, library=[], tags=[], inbox=[], flattenedProjects=[], flattenedTags=[], flattenedTasks=[];
+        function list(a){a.ending=a;return a;}
+        list(library);list(tags);list(inbox);
+        function Entity(name,pos){
+          this.id={primaryKey:name};this.name=name;rows[name]=this;
+          this.children=list([]);this.sections=this.children;this.ending=this.children;
+          this.tags=[];this.projects=[];this.tasks=[];this.notifications=[];
+          this.addNotification=d=>this.notifications.push({kind:1,absoluteFireDate:d});
+          this.removeNotification=n=>this.notifications.splice(this.notifications.indexOf(n),1);
+          this.status=1;this.taskStatus=1;this.active=true;this.before={anchor:this};
+          pos.push(this);
+        }
+        var Task=Entity, Project=Entity, Tag=Entity, Folder=Entity;
+        Entity.byIdentifier=id=>rows[id]||null;
+        Entity.Status={Active:1,Available:1,OnHold:2,Dropped:3,Done:4};
+        Task.RepetitionMethod={Fixed:1};
+        Task.Notification={Kind:{Absolute:1,DueRelative:2}};
+        Task.RepetitionRule=function(rule){this.ruleString=rule;};
+        function deleteObject(o){delete rows[o.id.primaryKey];}
+        function moveSections(objects,pos){pos.push(objects[0]);objects[0].parentFolder=folder;objects[0].parent=folder;}
+        function moveTags(objects,pos){pos.push(objects[0]);objects[0].parent=tag;}
+        function moveTasks(objects,pos){inbox.splice(inbox.indexOf(objects[0]),1);inbox.unshift(objects[0]);}
+        var folder=new Folder("f",library), tag=new Tag("g",tags), project=new Project("p",library);
+        new Folder("f2",library);new Tag("g2",tags);
+        project.task={id:{primaryKey:"root"},modified:null};
+        var other=new Task("other",inbox),t=new Task("t",inbox);
+        t.notifications.push({kind:2,relativeFireOffset:120,absoluteFireDate:new Date("2027-01-01T17:00:00Z")});
+        t.addNotification(new Date("2027-02-01T17:00:00Z"));
+        """
+        cases = [
+            ("create_project", {"name":"New"}), ("create_folder", {"name":"New"}),
+            ("create_tag", {"name":"New"}), ("update_project", {"id":"p","status":"on_hold"}),
+            ("update_folder", {"id":"f","name":"Renamed"}), ("update_tag", {"id":"g","name":"Renamed"}),
+            ("move_project", {"id":"p","parent_id":"f"}),
+            ("move_tag", {"id":"g2","parent_id":"g"}),
+            ("move_folder", {"id":"f2","parent_id":"f"}),
+            ("update_project", {"id":"p","name":"Changed","note":"Test note"}),
+            ("move_task", {"id":"t","destination":"inbox","before_id":"other"}),
+            ("set_planned_date", {"id":"t","planned_date":"2027-01-01T17:00:00Z"}),
+            ("set_recurrence", {"id":"t","rule":"FREQ=WEEKLY"}),
+            ("add_notification", {"id":"t","fire_date":"2027-01-01T17:00:00Z"}),
+            ("remove_notification", {"id":"t","fire_date":"2027-02-01T17:00:00Z"}),
+            ("delete_folder", {"id":"f"}), ("delete_tag", {"id":"g"}),
+        ]
+        for action, args in cases:
+            with self.subTest(action=action):
+                preview = self.run_js(setup, op="inspect_extended", action=action, args=args)
+                self.assertTrue(preview["ok"], preview)
+                result = self.run_js(setup, op="apply_extended", action=action, args=args, snapshot=preview["snapshot"])
+                self.assertTrue(result["ok"], result)
+        for action,args in (("move_folder",{"id":"f","parent_id":"f"}),
+                            ("move_tag",{"id":"g","parent_id":"g"}),
+                            ("delete_tag",{"id":"g"}),
+                            ("remove_notification",{"id":"t","fire_date":"2027-01-01T17:00:00Z"})):
+            self.assertFalse(self.run_js(setup+"tag.tasks.push(t);", op="inspect_extended",
+                                         action=action, args=args)["ok"])
