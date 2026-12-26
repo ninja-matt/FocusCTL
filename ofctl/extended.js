@@ -117,7 +117,6 @@ function extendedAction(payload, limits) {
   if (creating) result = new model(a.name, position);
   else if (deleting) {
     deleteObject(item);
-    if (model.byIdentifier(a.id)) throw Error("Deletion not confirmed");
     return {ok:true, deletedId:a.id};
   } else if (moving) {
     if (kind === "task") moveTasks([item], position);

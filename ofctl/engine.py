@@ -673,6 +673,20 @@ class OfctlEngine:
                 "approval_sha256 does not match preview plan; re-run preview and confirm exact plan.",
             )
 
+    def _confirm_delete(self, kind: str, target_id: str, result: dict[str, Any]) -> dict[str, Any]:
+        # A deleted object can still be visible inside the mutating evaluation.
+        if result.get("ok") is True and (result.get("deletedId") != target_id or result.get("error")):
+            raise OfctlError(ERR_SCHEMA_DRIFT, "Delete acknowledgement ID mismatch")
+        check, _ = self._raw_call(
+            {"op": "verify_delete", "kind": kind, "id": target_id}, self.config.read_timeout_s
+        )
+        if (check.get("ok") is not True or check.get("absent") is not True
+                or check.get("kind") != kind or check.get("id") != target_id):
+            raise OfctlError(ERR_SCHEMA_DRIFT, "Delete not confirmed by independent lookup")
+        if result.get("error") == ERR_INTERNAL:
+            return {"ok": True, "deletedId": target_id, "kind": kind, "mode": "delete"}
+        return result
+
     def apply(self, preview: dict[str, Any], approval_sha256: str, *, action: str | None = None) -> dict[str, Any]:
         self._assert_writes_enabled()
         self._verify_preview_hash(preview, approval_sha256)
@@ -749,7 +763,14 @@ class OfctlEngine:
         try:
             self._assert_writes_enabled()
             res, _ = self._raw_call(preview["payload"], self.config.write_timeout_s)
-            if res.get("error") == ERR_INTERNAL:
+            if op_type.startswith("delete_") and not isinstance(res.get("ok"), bool):
+                raise OfctlError(ERR_SCHEMA_DRIFT, "Invalid delete response")
+            if op_type.startswith("delete_") and (res.get("ok") is True or res.get("error") == ERR_INTERNAL):
+                try:
+                    res = self._confirm_delete(action_kind(op_type), target_id, res)
+                except OfctlError as exc:
+                    raise OfctlError(ERR_SCHEMA_DRIFT, "Unable to verify deletion") from exc
+            elif res.get("error") == ERR_INTERNAL:
                 raise OfctlError(ERR_SCHEMA_DRIFT, "Native mutation interrupted; verify before retrying")
             if res.get("ok"):
                 result_id = res.get("deletedId") if op_type.startswith("delete_") else (res.get("item") or {}).get("id")

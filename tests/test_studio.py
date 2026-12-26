@@ -28,6 +28,20 @@ class StudioTests(unittest.TestCase):
         missing = self.run_js("var Task = {byIdentifier:function(){return null;}};", op="show", id="missing")
         self.assertEqual(missing["error"], "not_found")
 
+    def test_delete_uses_fresh_evaluation_for_absence(self):
+        setup = """
+        var flattenedTasks=[], flattenedProjects=[], flattenedTags=[];
+        var Task={byIdentifier:function(){return {};}}, Project=Task, Tag=Task, Folder=Task;
+        function deleteObject(obj) {} // Same evaluation still sees the object.
+        """
+        result = self.run_js(setup, op="apply_drop_or_delete", kind="task", mode="delete", id="t")
+        self.assertEqual(result["deletedId"], "t")
+        for kind in ("task", "project", "tag", "folder"):
+            missing = setup + kind.title() + "={byIdentifier:function(id){return id==='t'?null:{};}};"
+            check = self.run_js(missing, op="verify_delete", kind=kind, id="t")
+            self.assertEqual(check, {"ok": True, "kind": kind, "id": "t", "absent": True})
+            self.assertFalse(self.run_js(setup, op="verify_delete", kind=kind, id="t")["absent"])
+
     def test_stats_traverses_tasks_once_and_stops_at_limit(self):
         setup = """
         var flattenedProjects=[], flattenedTags=[], inbox=[], flattenedFolders=[], Perspective={};

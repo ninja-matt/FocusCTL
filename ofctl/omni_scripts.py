@@ -252,6 +252,11 @@ _DISPATCH_JS = r"""
     }
     var limitExceeded = { ok: false, error: "limit_exceeded", message: "Collection exceeds limit" };
 
+    if (op === "verify_delete") {
+      var model = {task: Task, project: Project, tag: Tag, folder: Folder}[payload.kind];
+      return JSON.stringify({ok: true, kind: payload.kind, id: payload.id,
+                             absent: model.byIdentifier(payload.id) == null});
+    }
     if (op === "verify_extended") return JSON.stringify(verifyExtended(payload));
     if (op === "inspect_extended" || op === "apply_extended") {
       return JSON.stringify(extendedAction(payload, limits));
@@ -570,7 +575,6 @@ _DISPATCH_JS = r"""
         }
       } else if (payload.mode === "delete") {
         deleteObject(obj);
-        if ((kind === "project" ? Project : Task).byIdentifier(payload.id)) throw Error("Delete not confirmed");
         return JSON.stringify({ ok: true, mode: "delete", deletedId: payload.id, kind: kind });
       }
       return JSON.stringify({ ok: false, error: "invalid_input", message: "mode must be drop or delete" });

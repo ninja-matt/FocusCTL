@@ -189,6 +189,9 @@ class TestEngineAndFailureInjection(unittest.TestCase):
                         "buildVersion": "190.4", "counts": dict.fromkeys(("tasks", "projects", "tags", "folders", "inbox"))}
             if op == "inbox":
                 return {"ok": True, "complete": True, "total": len(self.tasks), "tasks": list(self.tasks.values())}
+            if op == "verify_delete":
+                return {"ok": True, "kind": payload["kind"], "id": payload["id"],
+                        "absent": payload["id"] not in self.tasks}
             if op == "show":
                 t = self.tasks.get(payload["id"])
                 if not t:
@@ -542,6 +545,48 @@ class TestEngineAndFailureInjection(unittest.TestCase):
         res = self.engine.apply(prev, prev["approvalSha256"])
         self.assertTrue(res["ok"])
         self.assertNotIn("t-1", self.tasks)
+
+    def test_delete_native_error_after_mutation_is_confirmed_without_replay(self):
+        original = self.transport.handler
+
+        def handler(payload, timeout):
+            result = original(payload, timeout)
+            if payload["op"] == "apply_drop_or_delete":
+                return {"ok": False, "error": "internal_error"}
+            return result
+
+        self.transport.handler = handler
+        plan = self.engine.preview_drop_or_delete("t-1", mode="delete")["preview"]
+        result = self.engine.apply(plan, plan["approvalSha256"])
+        self.assertEqual(result["resultId"], "t-1")
+        self.assertTrue(self.engine.apply(plan, plan["approvalSha256"])["idempotentReplay"])
+        self.assertEqual([p["op"] for p in self.transport.calls][-2:], ["apply_drop_or_delete", "verify_delete"])
+        self.assertFalse(self.journal.get_dead_letters(unresolved_only=True))
+
+    def test_delete_unconfirmed_stays_unknown(self):
+        original = self.transport.handler
+        for n, change in enumerate(({"absent": False}, {"id": "other"}, {"kind": "tag"},
+                                    {"absent": "true"}, {"ok": False}, None)):
+            with self.subTest(change=change):
+                tid = f"test-{n}"
+                self.tasks[tid] = _make_task(tid)
+
+                def handler(payload, timeout):
+                    result = original(payload, timeout)
+                    if payload["op"] == "verify_delete":
+                        if change is None:
+                            raise OfctlError(ERR_TCC_DENIED, "Read denied")
+                        result.update(change)
+                    return result
+
+                self.transport.handler = handler
+                plan = self.engine.preview_drop_or_delete(tid, mode="delete")["preview"]
+                with self.assertRaises(OfctlError) as ctx:
+                    self.engine.apply(plan, plan["approvalSha256"])
+                self.assertEqual(ctx.exception.code, ERR_UNKNOWN_OUTCOME)
+                self.assertEqual(self.journal.get_operation(plan["operationId"])["status"], "unknown")
+                self.assertEqual(sum(p["op"] == "apply_drop_or_delete" and p["id"] == tid
+                                     for p in self.transport.calls), 1)
 
     def test_mcp_stdio_protocol_and_tool_annotations(self) -> None:
         server = McpStdioServer(self.engine)
