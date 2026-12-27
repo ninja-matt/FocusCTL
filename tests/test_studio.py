@@ -10,9 +10,44 @@ import tempfile
 import unittest
 
 from ofctl.omni_scripts import build_omni_automation_script
+from ofctl.mcp_server import McpStdioServer
+from unittest.mock import Mock
 
 
 class StudioTests(unittest.TestCase):
+    def test_forecast_effective_dates_and_continuation(self):
+        setup = """
+        var flattenedProjects=[], flattenedTags=[], inbox=[], flattenedFolders=[], Perspective={};
+        var Task={Status:{Dropped:1,Overdue:2,DueSoon:3,Blocked:4,Completed:5}};
+        var flattenedTasks=[
+          {completed:false,taskStatus:5,effectiveDueDate:new Date(0)},
+          {id:{primaryKey:'inherited'},taskStatus:4,effectiveDueDate:new Date(0)},
+          {id:{primaryKey:'future'},taskStatus:3,effectiveDueDate:new Date('2099-01-02T00:00:00Z')},
+          {id:{primaryKey:'past'},taskStatus:2,effectiveDueDate:new Date(0)},
+          {taskStatus:1,effectiveDueDate:new Date(0)}, {completed:true,effectiveDueDate:new Date(0)}
+        ];
+        """
+        args = dict(op="forecast", nowUtc="2099-01-01T00:00:00Z", horizonUtc="2099-01-02T00:00:00Z", limit=2)
+        first = self.run_js(setup, **args)
+        self.assertEqual(first["upcoming"][0]["id"], "future")
+        self.assertEqual(first["overdue"][0]["id"], "inherited")
+        last = self.run_js(setup, offset=first["nextOffset"], **args)
+        self.assertEqual([t["id"] for t in last["overdue"]], ["past"])
+        self.assertIsNone(last["nextOffset"])
+        counts = self.run_js(setup, op="stats")["tasks"]
+        self.assertEqual(counts["overdue"], first["counts"]["overdue"])
+        self.assertEqual((counts["nativeOverdue"], counts["dueSoon"]), (1, 1))
+        self.assertEqual(counts["completed"], 2)
+        self.assertEqual(self.run_js(setup, op="search")["total"], 3)
+
+    def test_search_bytes_preserve_cursor(self):
+        engine = Mock()
+        engine.search.return_value = dict(total=80, offset=5, tasks=[
+            {"id": i, "name": '🌱"' * 300} for i in range(5, 80)])
+        page = McpStdioServer(engine).dispatch_tool("ofctl_search", {"limit": 75, "offset": 5})
+        self.assertLess(len(json.dumps(json.dumps(page, ensure_ascii=False), ensure_ascii=False).encode()), 42000)
+        self.assertEqual([t["id"] for t in page["tasks"]], list(range(5, page["nextOffset"])))
+
     def run_js(self, setup, **payload):
         script = setup + "\n" + build_omni_automation_script(payload)
         return json.loads(subprocess.check_output(

@@ -51,6 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fc = sub.add_parser("forecast", help="List overdue, upcoming, and deferred tasks")
     p_fc.add_argument("--days", type=int, default=7)
+    p_fc.add_argument("--limit", type=int, default=5000)
+    p_fc.add_argument("--offset", type=int, default=0)
     p_fc.add_argument("--no-deferred", action="store_true")
     p_fc.add_argument("--include-notes", action="store_true")
 
@@ -177,7 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "flagged":
             _emit(engine.flagged(include_notes=args.include_notes))
         elif args.command == "forecast":
-            _emit(engine.forecast(days=args.days, include_deferred=not args.no_deferred, include_notes=args.include_notes))
+            _emit(engine.forecast(days=args.days, include_deferred=not args.no_deferred,
+                                  include_notes=args.include_notes, limit=args.limit, offset=args.offset))
         elif args.command == "projects":
             _emit(engine.projects(status=args.status))
         elif args.command == "tags":

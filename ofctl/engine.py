@@ -356,16 +356,21 @@ class OfctlEngine:
         res["tasks"] = self._stamp_tasks(res.get("tasks", []))
         return res
 
-    def forecast(self, days: int = 7, include_deferred: bool = True, include_notes: bool = False) -> dict[str, Any]:
+    def forecast(self, days: int = 7, include_deferred: bool = True, include_notes: bool = False,
+                 limit: int = MAX_RETURNED_TASKS, offset: int = 0) -> dict[str, Any]:
         if days < 1 or days > 365:
             raise OfctlError(ERR_INVALID_INPUT, "days must be between 1 and 365")
+        if not 1 <= limit <= MAX_RETURNED_TASKS or offset < 0:
+            raise OfctlError(ERR_INVALID_INPUT, f"limit must be 1..{MAX_RETURNED_TASKS} and offset >= 0")
         now = datetime.now(timezone.utc)
         horizon = now + timedelta(days=days)
         res = self._execute_read(
             {
                 "op": "forecast",
-                "nowUtc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "horizonUtc": horizon.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "limit": limit,
+                "offset": offset,
+                "nowUtc": now.isoformat(timespec="milliseconds"),
+                "horizonUtc": horizon.isoformat(timespec="milliseconds"),
                 "includeDeferred": include_deferred,
                 "includeNotes": include_notes,
             },

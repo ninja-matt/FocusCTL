@@ -32,6 +32,7 @@ in the doctor response. The installer stages a versioned release under
 ```sh
 ~/bin/ofctl inbox
 ~/bin/ofctl forecast --days 7
+~/bin/ofctl forecast --days 7 --limit 20 --offset 0
 ~/bin/ofctl search "groceries"
 ~/bin/ofctl get-task TASK_ID
 ~/bin/ofctl preview-create --name "Buy groceries"
@@ -41,6 +42,14 @@ in the doctor response. The installer stages a versioned release under
 Commands return JSON. Task output and previews can contain private notes, so
 review them before sharing. Custom perspectives can be listed, but their
 contents are not evaluated.
+
+Forecast pages run through upcoming, overdue, then deferred tasks. `counts`
+covers all matches. `stats.tasks.overdue` uses effective deadlines, including
+inherited dates; `nativeOverdue` and `dueSoon` reflect OmniFocus statuses.
+Active lists exclude tasks with completed status even if their own flag is false.
+For MCP forecast and search, follow `nextOffset` until null: the byte budget
+can shorten a page. Large default forecasts return `compact: true` with IDs,
+names and effective dates. Specify `limit` for full records or fetch by ID.
 
 ## Connect an MCP client
 

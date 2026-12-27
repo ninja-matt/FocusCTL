@@ -10,7 +10,34 @@ from . import MCP_PROTOCOL_VERSION, __version__
 from .actions import EXTENDED, GETTERS, NAMED, action_fields, preview_name
 from .config import MAX_IO_BYTES
 from .engine import OfctlEngine
-from .errors import ERR_INVALID_INPUT, OfctlError
+from .errors import ERR_INVALID_INPUT, ERR_LIMIT_EXCEEDED, OfctlError
+
+
+def _bridge_page(out: dict[str, Any], buckets: tuple[str, ...], compact: bool = False) -> dict[str, Any]:
+    # Budget the escaped JSON inside MCP text, leaving room for the remote envelope.
+    remaining = 40_000
+    sent = 0
+    for key in buckets:
+        page = []
+        for task in out[key]:
+            if compact:
+                task = {k: task[k] for k in ("id", "name", "effectiveDueDate", "effectiveDeferDate")}
+            size = len(json.dumps(json.dumps(task, ensure_ascii=False), ensure_ascii=False).encode()) + 2
+            if size > remaining:
+                if not sent:
+                    raise OfctlError(ERR_LIMIT_EXCEEDED, "Task exceeds bridge budget; use CLI or omit notes")
+                remaining = 0
+                break
+            remaining -= size
+            page.append(task)
+            sent += 1
+        out[key] = page
+    if compact:
+        out["compact"] = True
+    end = out["offset"] + sent
+    out["hasMore"] = end < out["total"]
+    out["nextOffset"] = end if out["hasMore"] else None
+    return out
 
 
 def _tool_def(
@@ -80,9 +107,11 @@ TOOLS: list[dict[str, Any]] = [
     _tool_def(
         "ofctl_forecast",
         "Show OmniFocus Forecast",
-        "Return overdue, upcoming due (next N days), and deferred tasks. Read-only.",
+        "Forecast upcoming, overdue, then deferred tasks. Follow nextOffset. Set limit for full records. Read-only.",
         {
             "days": {"type": "integer", "minimum": 1, "maximum": 365, "default": 7},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 5000},
+            "offset": {"type": "integer", "minimum": 0, "default": 0},
             "include_deferred": {"type": "boolean", "default": True},
             "include_notes": {"type": "boolean", "default": False},
         },
@@ -369,11 +398,16 @@ class McpStdioServer:
         if name == "ofctl_flagged":
             return e.flagged(include_notes=bool(args.get("include_notes", False)))
         if name == "ofctl_forecast":
-            return e.forecast(
+            compact = "limit" not in args and not args.get("include_notes")
+            result = e.forecast(
                 days=int(args.get("days", 7)),
+                limit=min(args.get("limit", 250 if compact else 100), 250),
+                offset=args.get("offset", 0),
                 include_deferred=bool(args.get("include_deferred", True)),
                 include_notes=bool(args.get("include_notes", False)),
             )
+            return _bridge_page(result, ("upcoming", "overdue", "deferred"),
+                                compact and len(json.dumps(result).encode()) > 32000)
         if name == "ofctl_projects":
             return e.projects(status=str(args.get("status", "active")))
         if name == "ofctl_tags":
@@ -383,16 +417,17 @@ class McpStdioServer:
         if name == "ofctl_perspectives":
             return e.perspectives()
         if name == "ofctl_search":
-            return e.search(
+            result = e.search(
                 query=str(args.get("query", "")),
                 project=args.get("project"),
                 tag=args.get("tag"),
                 flagged_only=bool(args.get("flagged_only", False)),
                 include_completed=bool(args.get("include_completed", False)),
                 include_notes=bool(args.get("include_notes", False)),
-                limit=int(args.get("limit", 100)),
+                limit=min(args.get("limit", 100), 100),
                 offset=int(args.get("offset", 0)),
             )
+            return _bridge_page(result, ("tasks",))
         if name == "ofctl_show":
             return e.show(item_id=str(args["id"]), kind=str(args.get("kind", "task")))
         if name == "ofctl_preview_create_task":

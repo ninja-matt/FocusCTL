@@ -28,6 +28,11 @@ function iso(d) {
   return d ? d.toISOString() : null;
 }
 
+function isCompleted(t) {
+  // A completed ancestor can supply the status without setting the task's own flag.
+  return t.completed || t.taskStatus === Task.Status.Completed;
+}
+
 function taskStatusStr(t) {
   if (t.taskStatus === Task.Status.Available) return "available";
   if (t.taskStatus === Task.Status.Blocked) return "blocked";
@@ -263,14 +268,16 @@ _DISPATCH_JS = r"""
     }
 
     if (op === "stats") {
+      var statsNow = Date.now(), nativeOverdue = 0;
       var totalTasks = 0, activeTasks = 0, flaggedTasks = 0, overdueTasks = 0, dueSoonTasks = 0, completedTasks = 0;
       scanTasks(flattenedTasks, function(t) {
         totalTasks++;
-        if (t.completed) { completedTasks++; return; }
+        if (isCompleted(t)) { completedTasks++; return; }
         if (t.taskStatus === Task.Status.Dropped) return;
         activeTasks++;
         if (t.effectiveFlagged) flaggedTasks++;
-        if (t.taskStatus === Task.Status.Overdue) overdueTasks++;
+        if (t.taskStatus === Task.Status.Overdue) nativeOverdue++;
+        if (t.effectiveDueDate && t.effectiveDueDate.getTime() < statsNow) overdueTasks++;
         if (t.taskStatus === Task.Status.DueSoon) dueSoonTasks++;
       });
       var projCounts = { total: 0, active: 0, on_hold: 0, completed: 0, dropped: 0 };
@@ -284,7 +291,7 @@ _DISPATCH_JS = r"""
         ok: true,
         complete: true,
         inbox: inbox.length,
-        tasks: { total: totalTasks, active: activeTasks, flagged: flaggedTasks, overdue: overdueTasks, dueSoon: dueSoonTasks, completed: completedTasks },
+        tasks: { total: totalTasks, active: activeTasks, flagged: flaggedTasks, overdue: overdueTasks, nativeOverdue: nativeOverdue, dueSoon: dueSoonTasks, completed: completedTasks },
         projects: projCounts,
         tags: flattenedTags.length,
         folders: flattenedFolders.length,
@@ -295,7 +302,7 @@ _DISPATCH_JS = r"""
     if (op === "inbox") {
       var items = [];
       scanTasks(inbox, function(t) {
-        if (!payload.includeCompleted && (t.completed || t.taskStatus === Task.Status.Dropped)) return;
+        if (!payload.includeCompleted && (isCompleted(t) || t.taskStatus === Task.Status.Dropped)) return;
         items.push(serializeTask(t, !!payload.includeNotes));
       });
       if (items.length > limits.maxReturned) {
@@ -307,7 +314,7 @@ _DISPATCH_JS = r"""
     if (op === "flagged") {
       var items = [];
       scanTasks(flattenedTasks, function(t) {
-        if (t.completed || t.taskStatus === Task.Status.Dropped) return;
+        if (isCompleted(t) || t.taskStatus === Task.Status.Dropped) return;
         if (t.effectiveFlagged) items.push(serializeTask(t, !!payload.includeNotes));
       });
       if (items.length > limits.maxReturned) {
@@ -321,26 +328,38 @@ _DISPATCH_JS = r"""
       var overdue = [], upcoming = [], deferred = [];
       var nowMs = new Date(payload.nowUtc).getTime();
       scanTasks(flattenedTasks, function(t) {
-        if (t.completed || t.taskStatus === Task.Status.Dropped) return;
+        if (isCompleted(t) || t.taskStatus === Task.Status.Dropped) return;
         var due = t.effectiveDueDate;
         var def = t.effectiveDeferDate;
         var inDueBucket = false;
         if (due) {
           var dMs = due.getTime();
-          if (dMs < nowMs) { overdue.push(serializeTask(t, !!payload.includeNotes)); inDueBucket = true; }
-          else if (dMs <= horizonMs) { upcoming.push(serializeTask(t, !!payload.includeNotes)); inDueBucket = true; }
+          if (dMs < nowMs) { overdue.push(t); inDueBucket = true; }
+          else if (dMs <= horizonMs) { upcoming.push(t); inDueBucket = true; }
         }
         if (!inDueBucket && payload.includeDeferred && def && def.getTime() <= horizonMs && def.getTime() >= nowMs - 86400000) {
-          deferred.push(serializeTask(t, !!payload.includeNotes));
+          deferred.push(t);
         }
-        if (overdue.length + upcoming.length + deferred.length > limits.maxReturned) throw limitExceeded;
       });
+      var offset = payload.offset || 0, limit = Math.min(payload.limit || limits.maxReturned, limits.maxReturned);
+      var total = upcoming.length + overdue.length + deferred.length;
+      var cursor = 0;
+      function forecastPage(items) {
+        var start = cursor;
+        cursor += items.length;
+        return items.slice(Math.max(0, offset - start), Math.max(0, offset + limit - start))
+          .map(function(t) { return serializeTask(t, !!payload.includeNotes); });
+      }
       return JSON.stringify({
         ok: true,
         complete: true,
-        overdue: overdue,
-        upcoming: upcoming,
-        deferred: deferred
+        total: total, offset: offset, limit: limit,
+        counts: {upcoming: upcoming.length, overdue: overdue.length, deferred: deferred.length},
+        hasMore: offset + limit < total,
+        nextOffset: offset + limit < total ? offset + limit : null,
+        upcoming: forecastPage(upcoming),
+        overdue: forecastPage(overdue),
+        deferred: forecastPage(deferred)
       });
     }
 
@@ -389,7 +408,7 @@ _DISPATCH_JS = r"""
       var total = 0;
       var page = [];
       scanTasks(flattenedTasks, function(t) {
-        if (!payload.includeCompleted && (t.completed || t.taskStatus === Task.Status.Dropped)) return;
+        if (!payload.includeCompleted && (isCompleted(t) || t.taskStatus === Task.Status.Dropped)) return;
         if (payload.flaggedOnly && !t.effectiveFlagged) return;
         if (payload.project && (!t.containingProject || (t.containingProject.name !== payload.project && t.containingProject.id.primaryKey !== payload.project))) return;
         if (payload.tag) {
