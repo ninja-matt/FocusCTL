@@ -10,6 +10,7 @@ import re
 import sys
 import time
 import uuid
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -123,6 +124,7 @@ class OfctlEngine:
         self.config = config
         self.transport = transport
         self.journal = journal
+        self._catalog_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
     # ---- Guardrails: Killswitch & Circuit Breaker ----
 
@@ -169,7 +171,6 @@ class OfctlEngine:
             if not res.get("ok"):
                 self.journal.record_failure("half_open_probe_failed", self.config.breaker_threshold, immediate_trip=True)
                 raise OfctlError(ERR_BRIDGE_UNREADY, "Half-open canary probe failed", retryable=True)
-            self.journal.record_success()
 
     def _raw_call(self, payload: dict[str, Any], timeout_s: float) -> tuple[dict[str, Any], float]:
         op_name = str(payload.get("op", "unknown"))
@@ -196,9 +197,7 @@ class OfctlEngine:
         self.journal.record_metric(
             op_name, dur_ms, ok=bool(res.get("ok")), error_code=res.get("error")
         )
-        if res.get("ok"):
-            self.journal.record_success()
-        elif res.get("error") == ERR_INTERNAL:
+        if not res.get("ok") and res.get("error") == ERR_INTERNAL:
             self.journal.record_failure(
                 reason=f"js_internal_error: {str(res.get('message', ''))[:120]}",
                 threshold=self.config.breaker_threshold,
@@ -357,7 +356,7 @@ class OfctlEngine:
         return res
 
     def forecast(self, days: int = 7, include_deferred: bool = True, include_notes: bool = False,
-                 limit: int = MAX_RETURNED_TASKS, offset: int = 0) -> dict[str, Any]:
+                 limit: int = MAX_RETURNED_TASKS, offset: int = 0, *, auto_compact: bool = False) -> dict[str, Any]:
         if days < 1 or days > 365:
             raise OfctlError(ERR_INVALID_INPUT, "days must be between 1 and 365")
         if not 1 <= limit <= MAX_RETURNED_TASKS or offset < 0:
@@ -367,6 +366,7 @@ class OfctlEngine:
         res = self._execute_read(
             {
                 "op": "forecast",
+                "autoCompact": auto_compact,
                 "limit": limit,
                 "offset": offset,
                 "nowUtc": now.isoformat(timespec="milliseconds"),
@@ -376,15 +376,30 @@ class OfctlEngine:
             },
             require_complete=True,
         )
+        if res.get("compact"):
+            return res
         res["overdue"] = self._stamp_tasks(res.get("overdue", []))
         res["upcoming"] = self._stamp_tasks(res.get("upcoming", []))
         res["deferred"] = self._stamp_tasks(res.get("deferred", []))
         return res
 
+    def _catalog(self, op: str, status: str = "") -> dict[str, Any]:
+        key = (op, status)
+        cached = self._catalog_cache.get(key)
+        if cached and time.monotonic() < cached[0]:
+            if self.journal.get_breaker()["state"] == "closed":
+                return deepcopy(cached[1])
+        payload = {"op": op}
+        if status:
+            payload["status"] = status
+        result = self._execute_read(payload, require_complete=True)
+        self._catalog_cache[key] = (time.monotonic() + 5, deepcopy(result))
+        return result
+
     def projects(self, status: str = "active") -> dict[str, Any]:
         if status not in ("active", "on_hold", "completed", "dropped", "all"):
             raise OfctlError(ERR_INVALID_INPUT, f"Invalid project status filter: {status!r}")
-        res = self._execute_read({"op": "projects", "status": status}, require_complete=True)
+        res = self._catalog("projects", status)
         for p in res.get("projects", []):
             p["revisionHash"] = compute_project_revision(p)
         return res
@@ -392,13 +407,13 @@ class OfctlEngine:
     def tags(self, status: str = "active") -> dict[str, Any]:
         if status not in ("active", "on_hold", "dropped", "all"):
             raise OfctlError(ERR_INVALID_INPUT, f"Invalid tag status filter: {status!r}")
-        return self._execute_read({"op": "tags", "status": status}, require_complete=True)
+        return self._catalog("tags", status)
 
     def folders(self) -> dict[str, Any]:
-        return self._execute_read({"op": "folders"}, require_complete=True)
+        return self._catalog("folders")
 
     def perspectives(self) -> dict[str, Any]:
-        return self._execute_read({"op": "perspectives"}, require_complete=True)
+        return self._catalog("perspectives")
 
     def search(
         self,
@@ -436,6 +451,9 @@ class OfctlEngine:
         if not item_id or not isinstance(item_id, str):
             raise OfctlError(ERR_INVALID_INPUT, "id is required")
         res = self._execute_read({"op": "show", "id": item_id, "kind": kind})
+        return self._stamp_item(res, kind)
+
+    def _stamp_item(self, res: dict[str, Any], kind: str) -> dict[str, Any]:
         if kind == "task" and "item" in res:
             res["item"]["revisionHash"] = compute_task_revision(res["item"])
         elif kind == "project" and "item" in res:
@@ -444,6 +462,14 @@ class OfctlEngine:
                 res["tasks"] = self._stamp_tasks(res["tasks"])
         elif kind in ("tag", "folder") and "item" in res:
             res["item"]["revisionHash"] = compute_sha256(res["item"])
+        return res
+
+    def _inspect_extended(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        res = self._execute_read({"op": "inspect_extended", "action": action, "args": args})
+        if args.get("id"):
+            if not isinstance(res.get("item"), dict) or res["item"].get("id") != args["id"]:
+                raise OfctlError(ERR_SCHEMA_DRIFT, "Inspection target mismatch")
+            self._stamp_item(res, action_kind(action))
         return res
 
     def preview_extended(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -459,8 +485,9 @@ class OfctlEngine:
             if key in args:
                 args[key] = parse_local_datetime(args[key], self.config.timezone_name)
         target = args.get("id")
-        before = self.show(target, action_kind(action))["item"] if target else None
-        snapshot = self._execute_read({"op": "inspect_extended", "action": action, "args": args})["snapshot"]
+        inspection = self._inspect_extended(action, args)
+        before = inspection.get("item")
+        snapshot = inspection["snapshot"]
         plan = {
             "operation": action, "operationId": str(uuid.uuid4()),
             "targetId": target, "revisionBefore": before["revisionHash"] if before else None,
@@ -569,18 +596,19 @@ class OfctlEngine:
             apply_payload["estimatedMinutes"] = estimated_minutes
         if flagged is not None:
             apply_payload["flagged"] = bool(flagged)
-        if set_tags is not None:
-            res = self._execute_read({"op": "resolve_create_task", "name": current["name"], "tags": set_tags})
-            apply_payload["setTagIds"] = [t["id"] for t in res.get("tags", [])]
-        if move_to_project is not None:
-            if not move_to_project.strip():
-                raise OfctlError(ERR_INVALID_INPUT, "move_to_project must be a non-empty project name or ID")
-            res = self._execute_read(
-                {"op": "resolve_create_task", "name": current["name"], "project": move_to_project.strip(), "tags": []}
-            )
-            if not res.get("project"):
-                raise OfctlError(ERR_NOT_FOUND, f"Project not found: {move_to_project}")
-            apply_payload["moveToProjectId"] = res["project"]["id"]
+        if move_to_project is not None and not move_to_project.strip():
+            raise OfctlError(ERR_INVALID_INPUT, "move_to_project must be a non-empty project name or ID")
+        if set_tags is not None or move_to_project is not None:
+            res = self._execute_read({"op": "resolve_refs", "tags": set_tags or [],
+                                      "project": move_to_project.strip() if move_to_project else None})
+            if set_tags is not None:
+                if len(res.get("tags", [])) != len(set_tags):
+                    raise OfctlError(ERR_SCHEMA_DRIFT, "Incomplete tag resolution")
+                apply_payload["setTagIds"] = [t["id"] for t in res["tags"]]
+            if move_to_project is not None:
+                if not res.get("project"):
+                    raise OfctlError(ERR_NOT_FOUND, f"Project not found: {move_to_project}")
+                apply_payload["moveToProjectId"] = res["project"]["id"]
 
         require(len(apply_payload) > 2, "No task changes provided")
         scope = [f"task:{task_id}"]
@@ -729,9 +757,12 @@ class OfctlEngine:
                 f"Operation {op_id} previously failed ({existing_pre.get('error_code')}); generate a fresh preview/operationId.",
             )
 
+        inspection = None
+        if op_type in EXTENDED:
+            inspection = self._inspect_extended(op_type, preview["payload"]["args"])
         if target_id and rev_before:
             kind = action_kind(op_type)
-            live = self.show(target_id, kind=kind)["item"]
+            live = (inspection if inspection is not None else self.show(target_id, kind=kind))["item"]
             if live["revisionHash"] != rev_before:
                 self.journal.write_audit(op_type, "revision_mismatch", op_id, target_id, ERR_REVISION_MISMATCH, reversibility)
                 raise OfctlError(
@@ -740,11 +771,8 @@ class OfctlEngine:
                     retryable=False,
                 )
 
-        if op_type in EXTENDED:
-            payload = preview["payload"]
-            live_scope = self._execute_read({"op": "inspect_extended", "action": op_type, "args": payload["args"]})
-            if live_scope["snapshot"] != payload["snapshot"]:
-                raise OfctlError(ERR_REVISION_MISMATCH, "Action scope changed; preview again")
+        if inspection is not None and inspection["snapshot"] != preview["payload"]["snapshot"]:
+            raise OfctlError(ERR_REVISION_MISMATCH, "Action scope changed; preview again")
         self._assert_writes_enabled()
         # Metadata-only summary (never task titles or notes)
         raced = self.journal.record_intent(
@@ -767,6 +795,7 @@ class OfctlEngine:
         # Execute write — NEVER auto-retry; classify ANY post-intent transport/parse/limit failure as unknown (exit 75)
         try:
             self._assert_writes_enabled()
+            self._catalog_cache.clear()
             res, _ = self._raw_call(preview["payload"], self.config.write_timeout_s)
             if op_type.startswith("delete_") and not isinstance(res.get("ok"), bool):
                 raise OfctlError(ERR_SCHEMA_DRIFT, "Invalid delete response")

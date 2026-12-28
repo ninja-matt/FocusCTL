@@ -13,6 +13,7 @@ Design invariants for OmniFocus 4.10.3:
 from __future__ import annotations
 
 import json
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -28,34 +29,37 @@ function iso(d) {
   return d ? d.toISOString() : null;
 }
 
-function isCompleted(t) {
-  // A completed ancestor can supply the status without setting the task's own flag.
-  return t.completed || t.taskStatus === Task.Status.Completed;
+function inactive(t) {
+  if (t.completed) return true;
+  var status = t.taskStatus;
+  return status === Task.Status.Completed || status === Task.Status.Dropped;
 }
 
-function taskStatusStr(t) {
-  if (t.taskStatus === Task.Status.Available) return "available";
-  if (t.taskStatus === Task.Status.Blocked) return "blocked";
-  if (t.taskStatus === Task.Status.Completed) return "completed";
-  if (t.taskStatus === Task.Status.Dropped) return "dropped";
-  if (t.taskStatus === Task.Status.DueSoon) return "due_soon";
-  if (t.taskStatus === Task.Status.Next) return "next";
-  if (t.taskStatus === Task.Status.Overdue) return "overdue";
+function taskStatusStr(status) {
+  if (status === Task.Status.Available) return "available";
+  if (status === Task.Status.Blocked) return "blocked";
+  if (status === Task.Status.Completed) return "completed";
+  if (status === Task.Status.Dropped) return "dropped";
+  if (status === Task.Status.DueSoon) return "due_soon";
+  if (status === Task.Status.Next) return "next";
+  if (status === Task.Status.Overdue) return "overdue";
   return "unknown";
 }
 
 function projectStatusStr(p) {
-  if (p.status === Project.Status.Active) return "active";
-  if (p.status === Project.Status.OnHold) return "on_hold";
-  if (p.status === Project.Status.Done) return "completed";
-  if (p.status === Project.Status.Dropped) return "dropped";
+  var status = p.status;
+  if (status === Project.Status.Active) return "active";
+  if (status === Project.Status.OnHold) return "on_hold";
+  if (status === Project.Status.Done) return "completed";
+  if (status === Project.Status.Dropped) return "dropped";
   return "unknown";
 }
 
 function tagStatusStr(tg) {
-  if (tg.status === Tag.Status.Active) return "active";
-  if (tg.status === Tag.Status.OnHold) return "on_hold";
-  if (tg.status === Tag.Status.Dropped) return "dropped";
+  var status = tg.status;
+  if (status === Tag.Status.Active) return "active";
+  if (status === Tag.Status.OnHold) return "on_hold";
+  if (status === Tag.Status.Dropped) return "dropped";
   return "unknown";
 }
 
@@ -66,6 +70,7 @@ function automaticAncestor(t) {
 }
 
 function serializeTask(t, includeNote) {
+  var id = t.id.primaryKey, status = t.taskStatus, rule = t.repetitionRule, estimate = t.estimatedMinutes;
   var tags = toArr(t.tags).map(function(tg) {
     return { id: tg.id.primaryKey, name: tg.name };
   });
@@ -73,11 +78,11 @@ function serializeTask(t, includeNote) {
   var parent = t.parent;
   var noteStr = t.note || "";
   var rec = {
-    id: t.id.primaryKey,
+    id: id,
     name: t.name,
-    status: taskStatusStr(t),
+    status: taskStatusStr(status),
     completed: !!t.completed,
-    dropped: t.taskStatus === Task.Status.Dropped,
+    dropped: status === Task.Status.Dropped,
     inInbox: !!t.inInbox,
     flagged: !!t.flagged,
     effectiveFlagged: !!t.effectiveFlagged,
@@ -85,7 +90,7 @@ function serializeTask(t, includeNote) {
     effectiveDueDate: iso(t.effectiveDueDate),
     deferDate: iso(t.deferDate),
     plannedDate: iso(t.plannedDate),
-    recurrence: t.repetitionRule ? t.repetitionRule.ruleString : null,
+    recurrence: rule ? rule.ruleString : null,
     notifications: toArr(t.notifications).map(function(n) {
       if (n.kind === Task.Notification.Kind.Absolute) return {absolute:iso(n.absoluteFireDate)};
       if (n.kind === Task.Notification.Kind.DueRelative) return {relativeSeconds:n.relativeFireOffset};
@@ -94,18 +99,18 @@ function serializeTask(t, includeNote) {
     effectiveDeferDate: iso(t.effectiveDeferDate),
     completionDate: iso(t.completionDate),
     dropDate: iso(t.dropDate),
-    estimatedMinutes: t.estimatedMinutes !== null && t.estimatedMinutes !== undefined ? t.estimatedMinutes : null,
+    estimatedMinutes: estimate == null ? null : estimate,
     sequential: !!t.sequential,
     completedByChildren: !!t.completedByChildren,
     hasChildren: !!t.hasChildren,
-    isRepeating: t.repetitionRule !== null && t.repetitionRule !== undefined,
+    isRepeating: rule != null,
     projectId: proj ? proj.id.primaryKey : null,
     projectName: proj ? proj.name : null,
     parentTaskId: parent ? parent.id.primaryKey : null,
     isProjectRoot: !!t.project,
     tags: tags,
     noteLength: noteStr.length,
-    deepLink: "omnifocus:///task/" + t.id.primaryKey,
+    deepLink: "omnifocus:///task/" + id,
     modified: iso(t.modified)
   };
   if (includeNote) {
@@ -117,8 +122,9 @@ function serializeTask(t, includeNote) {
 
 function serializeProject(p) {
   var folder = p.parentFolder;
+  var root = p.task, id = p.id.primaryKey;
   return {
-    id: p.id.primaryKey,
+    id: id,
     name: p.name,
     status: projectStatusStr(p),
     sequential: !!p.sequential,
@@ -129,25 +135,25 @@ function serializeProject(p) {
     deferDate: iso(p.deferDate),
     folderId: folder ? folder.id.primaryKey : null,
     folderName: folder ? folder.name : null,
-    rootTaskId: p.task ? p.task.id.primaryKey : null,
-    modified: p.task ? iso(p.task.modified) : null,
+    rootTaskId: root ? root.id.primaryKey : null,
+    modified: root ? iso(root.modified) : null,
     childIds: toArr(p.children).map(function(c) { return c.id.primaryKey; }),
     note: p.note || "",
-    deepLink: "omnifocus:///project/" + p.id.primaryKey
+    deepLink: "omnifocus:///project/" + id
   };
 }
 
 function serializeTag(tg) {
   var parent = tg.parent;
-  var children = toArr(tg.children);
+  var childCount = tg.children.length;
   return {
     id: tg.id.primaryKey,
     name: tg.name,
     status: tagStatusStr(tg),
     parentId: parent ? parent.id.primaryKey : null,
     parentName: parent ? parent.name : null,
-    isLeaf: children.length === 0,
-    childCount: children.length,
+    isLeaf: childCount === 0,
+    childCount: childCount,
     modified: iso(tg.modified),
     allowsNextAction: !!tg.allowsNextAction
   };
@@ -168,7 +174,7 @@ function serializeFolder(f) {
 
 function checkCardinalityLimits(op, maxProjects, maxTags, maxDbTasks) {
   var write = op.indexOf("apply_") === 0;
-  var catalog = write || op === "resolve_create_task" || op === "stats";
+  var catalog = write || op === "resolve_create_task" || op === "resolve_refs" || op === "stats";
   var pCount = catalog || op === "projects" ? flattenedProjects.length : 0;
   var tgCount = catalog || op === "tags" ? flattenedTags.length : 0;
   var tCount = write || op === "resolve_create_task" ? flattenedTasks.length : 0;
@@ -272,13 +278,16 @@ _DISPATCH_JS = r"""
       var totalTasks = 0, activeTasks = 0, flaggedTasks = 0, overdueTasks = 0, dueSoonTasks = 0, completedTasks = 0;
       scanTasks(flattenedTasks, function(t) {
         totalTasks++;
-        if (isCompleted(t)) { completedTasks++; return; }
-        if (t.taskStatus === Task.Status.Dropped) return;
+        if (t.completed) { completedTasks++; return; }
+        var status = t.taskStatus;
+        if (status === Task.Status.Completed) { completedTasks++; return; }
+        if (status === Task.Status.Dropped) return;
         activeTasks++;
         if (t.effectiveFlagged) flaggedTasks++;
-        if (t.taskStatus === Task.Status.Overdue) nativeOverdue++;
-        if (t.effectiveDueDate && t.effectiveDueDate.getTime() < statsNow) overdueTasks++;
-        if (t.taskStatus === Task.Status.DueSoon) dueSoonTasks++;
+        if (status === Task.Status.Overdue) nativeOverdue++;
+        var due = t.effectiveDueDate;
+        if (due && due.getTime() < statsNow) overdueTasks++;
+        if (status === Task.Status.DueSoon) dueSoonTasks++;
       });
       var projCounts = { total: 0, active: 0, on_hold: 0, completed: 0, dropped: 0 };
       flattenedProjects.forEach(function(p) {
@@ -302,7 +311,7 @@ _DISPATCH_JS = r"""
     if (op === "inbox") {
       var items = [];
       scanTasks(inbox, function(t) {
-        if (!payload.includeCompleted && (isCompleted(t) || t.taskStatus === Task.Status.Dropped)) return;
+        if (!payload.includeCompleted && inactive(t)) return;
         items.push(serializeTask(t, !!payload.includeNotes));
       });
       if (items.length > limits.maxReturned) {
@@ -314,7 +323,7 @@ _DISPATCH_JS = r"""
     if (op === "flagged") {
       var items = [];
       scanTasks(flattenedTasks, function(t) {
-        if (isCompleted(t) || t.taskStatus === Task.Status.Dropped) return;
+        if (inactive(t)) return;
         if (t.effectiveFlagged) items.push(serializeTask(t, !!payload.includeNotes));
       });
       if (items.length > limits.maxReturned) {
@@ -328,32 +337,36 @@ _DISPATCH_JS = r"""
       var overdue = [], upcoming = [], deferred = [];
       var nowMs = new Date(payload.nowUtc).getTime();
       scanTasks(flattenedTasks, function(t) {
-        if (isCompleted(t) || t.taskStatus === Task.Status.Dropped) return;
+        if (t.completed) return;
         var due = t.effectiveDueDate;
-        var def = t.effectiveDeferDate;
-        var inDueBucket = false;
-        if (due) {
-          var dMs = due.getTime();
-          if (dMs < nowMs) { overdue.push(t); inDueBucket = true; }
-          else if (dMs <= horizonMs) { upcoming.push(t); inDueBucket = true; }
+        var dMs = due ? due.getTime() : Infinity;
+        var bucket = dMs < nowMs ? overdue : dMs <= horizonMs ? upcoming : null;
+        if (!bucket && payload.includeDeferred) {
+          var def = t.effectiveDeferDate;
+          if (def && def.getTime() <= horizonMs && def.getTime() >= nowMs - 86400000) bucket = deferred;
         }
-        if (!inDueBucket && payload.includeDeferred && def && def.getTime() <= horizonMs && def.getTime() >= nowMs - 86400000) {
-          deferred.push(t);
-        }
+        if (bucket && !inactive(t)) bucket.push(t);
       });
       var offset = payload.offset || 0, limit = Math.min(payload.limit || limits.maxReturned, limits.maxReturned);
       var total = upcoming.length + overdue.length + deferred.length;
+      // At 50 rows even the full record keys, nulls and hashes exceed 32 KB.
+      var compact = payload.autoCompact && !payload.includeNotes && Math.min(limit, total - offset) >= 50;
       var cursor = 0;
       function forecastPage(items) {
         var start = cursor;
         cursor += items.length;
         return items.slice(Math.max(0, offset - start), Math.max(0, offset + limit - start))
-          .map(function(t) { return serializeTask(t, !!payload.includeNotes); });
+          .map(function(t) {
+            if (!compact) return serializeTask(t, !!payload.includeNotes);
+            return {id:t.id.primaryKey, name:t.name, effectiveDueDate:iso(t.effectiveDueDate),
+                    effectiveDeferDate:iso(t.effectiveDeferDate)};
+          });
       }
       return JSON.stringify({
         ok: true,
         complete: true,
         total: total, offset: offset, limit: limit,
+        compact: compact || undefined,
         counts: {upcoming: upcoming.length, overdue: overdue.length, deferred: deferred.length},
         hasMore: offset + limit < total,
         nextOffset: offset + limit < total ? offset + limit : null,
@@ -408,21 +421,18 @@ _DISPATCH_JS = r"""
       var total = 0;
       var page = [];
       scanTasks(flattenedTasks, function(t) {
-        if (!payload.includeCompleted && (isCompleted(t) || t.taskStatus === Task.Status.Dropped)) return;
+        var checkNote = q && (t.name || "").toLowerCase().indexOf(q) === -1;
+        if (checkNote && !payload.includeNotes) return;
+        if (payload.project) {
+          var proj = t.containingProject;
+          if (!proj || (proj.name !== payload.project && proj.id.primaryKey !== payload.project)) return;
+        }
+        if (payload.tag && !toArr(t.tags).some(function(tg) {
+          return tg.name === payload.tag || tg.id.primaryKey === payload.tag;
+        })) return;
+        if (!payload.includeCompleted && inactive(t)) return;
         if (payload.flaggedOnly && !t.effectiveFlagged) return;
-        if (payload.project && (!t.containingProject || (t.containingProject.name !== payload.project && t.containingProject.id.primaryKey !== payload.project))) return;
-        if (payload.tag) {
-          var hasTag = toArr(t.tags).some(function(tg) { return tg.name === payload.tag || tg.id.primaryKey === payload.tag; });
-          if (!hasTag) return;
-        }
-        if (q) {
-          var nameHay = (t.name || "").toLowerCase();
-          var hit = nameHay.indexOf(q) !== -1;
-          if (!hit && payload.includeNotes) {
-            hit = (t.note || "").toLowerCase().indexOf(q) !== -1;
-          }
-          if (!hit) return;
-        }
+        if (checkNote && (t.note || "").toLowerCase().indexOf(q) === -1) return;
         if (total >= offset && page.length < limit) {
           page.push(serializeTask(t, !!payload.includeNotes));
         }
@@ -470,7 +480,7 @@ _DISPATCH_JS = r"""
       return JSON.stringify({ ok: false, error: "invalid_input", message: "Unknown kind: " + kind });
     }
 
-    if (op === "resolve_create_task") {
+    if (op === "resolve_create_task" || op === "resolve_refs") {
       var destProj = null;
       if (payload.project) {
         var pr = resolveUniqueProjectByNameOrId(payload.project);
@@ -482,8 +492,11 @@ _DISPATCH_JS = r"""
       for (var i = 0; i < tagRefs.length; i++) {
         var tr = resolveUniqueTagByNameOrId(tagRefs[i]);
         if (!tr.ok) return JSON.stringify(tr);
-        resolvedTags.push(serializeTag(tr.tag));
+        resolvedTags.push(op === "resolve_refs" ? {id:tr.tag.id.primaryKey} : serializeTag(tr.tag));
       }
+      if (op === "resolve_refs") return JSON.stringify({
+        ok:true, project:destProj ? {id:destProj.id.primaryKey} : null, tags:resolvedTags
+      });
       var dupes = [];
       var parent = payload.parentTaskId ? Task.byIdentifier(payload.parentTaskId) : null;
       if (payload.parentTaskId && !parent) return JSON.stringify({ok:false,error:"not_found",message:"Missing parent"});
@@ -608,12 +621,17 @@ _DISPATCH_JS = r"""
 """
 
 
+@cache
+def _extended_js() -> str:
+    return Path(__file__).with_name("extended.js").read_text(encoding="utf-8")
+
+
 def build_omni_automation_script(payload: dict[str, Any]) -> str:
     """Wrap payload safely into an Omni Automation script with zero string interpolation."""
     serialized_payload = json.dumps(payload, ensure_ascii=True)
     extra = ""
     if payload.get("op") in ("inspect_extended", "apply_extended", "verify_extended"):
-        extra = Path(__file__).with_name("extended.js").read_text(encoding="utf-8")
+        extra = _extended_js()
     return f"{_PREAMBLE_JS}\n{extra}\n({_DISPATCH_JS})({serialized_payload});"
 
 

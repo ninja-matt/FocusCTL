@@ -400,6 +400,7 @@ class McpStdioServer:
         if name == "ofctl_forecast":
             compact = "limit" not in args and not args.get("include_notes")
             result = e.forecast(
+                auto_compact=compact,
                 days=int(args.get("days", 7)),
                 limit=min(args.get("limit", 250 if compact else 100), 250),
                 offset=args.get("offset", 0),

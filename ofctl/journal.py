@@ -305,26 +305,25 @@ class JournalStore:
 
         return self._run_tx(_tx)
 
+    @staticmethod
+    def _record_success(conn: sqlite3.Connection, dependency: str, now: float) -> None:
+        conn.execute(
+            """
+            INSERT INTO circuit_breaker
+                (dependency, state, failure_streak, last_success_ts, opened_at_ts, open_reason)
+            VALUES (?, 'closed', 0, ?, NULL, NULL)
+            ON CONFLICT(dependency) DO UPDATE SET
+                state = 'closed',
+                failure_streak = 0,
+                last_success_ts = excluded.last_success_ts,
+                opened_at_ts = NULL,
+                open_reason = NULL
+            """,
+            (dependency, now),
+        )
+
     def record_success(self, dependency: str = "omnifocus") -> None:
-        now = time.time()
-
-        def _tx(conn: sqlite3.Connection) -> None:
-            conn.execute(
-                """
-                INSERT INTO circuit_breaker
-                    (dependency, state, failure_streak, last_success_ts, opened_at_ts, open_reason)
-                VALUES (?, 'closed', 0, ?, NULL, NULL)
-                ON CONFLICT(dependency) DO UPDATE SET
-                    state = 'closed',
-                    failure_streak = 0,
-                    last_success_ts = excluded.last_success_ts,
-                    opened_at_ts = NULL,
-                    open_reason = NULL
-                """,
-                (dependency, now),
-            )
-
-        self._run_tx(_tx)
+        self._run_tx(lambda conn: self._record_success(conn, dependency, time.time()))
 
     def record_failure(
         self,
@@ -391,13 +390,13 @@ class JournalStore:
         now = time.time()
 
         def _tx(conn: sqlite3.Connection) -> None:
-            conn.execute(
+            inserted = conn.execute(
                 "INSERT INTO metrics (ts, operation, duration_ms, ok, error_code) VALUES (?, ?, ?, ?, ?)",
                 (now, operation, round(duration_ms, 2), 1 if ok else 0, error_code),
             )
-            conn.execute(
-                "DELETE FROM metrics WHERE id NOT IN (SELECT id FROM metrics ORDER BY id DESC LIMIT 2000)"
-            )
+            conn.execute("DELETE FROM metrics WHERE id <= ?", (inserted.lastrowid - 2000,))
+            if ok:
+                self._record_success(conn, "omnifocus", now)
 
         self._run_tx(_tx)
 

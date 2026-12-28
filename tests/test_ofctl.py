@@ -197,7 +197,7 @@ class TestEngineAndFailureInjection(unittest.TestCase):
                 if not t:
                     return {"ok": False, "error": "not_found", "message": "not found"}
                 return {"ok": True, "kind": "task", "item": dict(t)}
-            if op == "resolve_create_task":
+            if op in ("resolve_create_task", "resolve_refs"):
                 if payload.get("project") == "AmbiguousProj":
                     return {"ok": False, "error": ERR_AMBIGUOUS_NAME, "message": "ambiguous"}
                 dupes = [t for t in self.tasks.values() if t["name"] == payload.get("name")]
@@ -317,13 +317,48 @@ class TestEngineAndFailureInjection(unittest.TestCase):
         self.assertIsNone(payload["estimatedMinutes"])
         self.assertNotIn("deferDateUtc", payload)
 
+    def test_update_resolves_references_together(self):
+        plan = self.engine.preview_update_task("t-1", set_tags=["Desktop"], move_to_project="Systems")
+        self.assertEqual([p["op"] for p in self.transport.calls], ["show", "resolve_refs"])
+        self.assertEqual(plan["preview"]["payload"]["setTagIds"], ["tg-1"])
+        self.assertEqual(plan["preview"]["payload"]["moveToProjectId"], "p-1")
+
+    def test_catalog_cache_expiry_isolation_and_unknown_write(self):
+        original = self.transport.handler
+        reads = []
+
+        def handler(payload, timeout):
+            if payload["op"] == "tags":
+                reads.append(payload["status"])
+                return {"ok": True, "complete": True, "tags": [{"id": str(len(reads))}]}
+            return original(payload, timeout)
+
+        self.transport.handler = handler
+        with patch("ofctl.engine.time.monotonic", return_value=0) as clock:
+            self.engine.tags()["tags"].clear()
+            self.assertEqual(self.engine.tags()["tags"][0]["id"], "1")
+            self.engine.tags("all")
+            clock.return_value = 5
+            self.engine.tags()
+            plan = self.engine.preview_update_task("t-1", flagged=True)["preview"]
+            self.fail_mode = "timeout_on_write"
+            with self.assertRaises(OfctlError):
+                self.engine.apply(plan, plan["approvalSha256"])
+            self.engine.tags()
+        self.assertEqual(reads, ["active", "all", "active", "active"])
+        self.journal.record_failure("offline", 1, immediate_trip=True)
+        with patch("ofctl.engine.time.monotonic", return_value=6), self.assertRaises(OfctlError) as ctx:
+            self.engine.tags()
+        self.assertEqual(ctx.exception.code, ERR_CIRCUIT_OPEN)
+
     def test_extended_rechecks_scope_before_intent(self):
         original = self.transport.handler
         scope = ["task:t-1"]
 
         def handler(payload, timeout):
             if payload["op"] == "inspect_extended":
-                return {"ok": True, "snapshot": {"scope": list(scope)}}
+                return {"ok": True, "item": dict(self.tasks["t-1"]),
+                        "snapshot": {"scope": list(scope), "modified": self.tasks["t-1"].get("modified")}}
             return original(payload, timeout)
 
         self.transport.handler = handler
@@ -334,6 +369,15 @@ class TestEngineAndFailureInjection(unittest.TestCase):
             self.engine.apply(plan, plan["approvalSha256"])
         self.assertEqual(ctx.exception.code, ERR_REVISION_MISMATCH)
         self.assertIsNone(self.journal.get_operation(plan["operationId"]))
+        self.assertEqual([p["op"] for p in self.transport.calls], ["inspect_extended"] * 2)
+        scope.pop()
+        self.tasks["t-1"]["name"] = "changed"
+        self.tasks["t-1"]["modified"] = "2027-01-01T12:00:00Z"
+        with self.assertRaises(OfctlError) as ctx:
+            self.engine.apply(plan, plan["approvalSha256"])
+        self.assertEqual(ctx.exception.code, ERR_REVISION_MISMATCH)
+        self.assertIsNone(self.journal.get_operation(plan["operationId"]))
+        self.assertIn("revision_mismatch", self.cfg.audit_log_path.read_text())
         for name, args in (("set_recurrence", {"rule":"FREQ=UNSUPPORTED"}),
                            ("move_task", {"destination":"inbox","before_id":"a","after_id":"b"}),
                            ("add_notification", {"fire_date":"2026-03-08T02:30:00"})):
@@ -358,7 +402,7 @@ class TestEngineAndFailureInjection(unittest.TestCase):
 
         def handler(payload, timeout):
             if payload["op"] == "inspect_extended":
-                return {"ok": True, "snapshot": {"scope": ["task:t-1"]}}
+                return {"ok": True, "item": dict(self.tasks["t-1"]), "snapshot": {"scope": ["task:t-1"]}}
             if payload["op"] == "verify_extended":
                 return {"ok": True, "matches": matches}
             return original(payload, timeout)

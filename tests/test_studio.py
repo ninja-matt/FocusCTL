@@ -15,6 +15,40 @@ from unittest.mock import Mock
 
 
 class StudioTests(unittest.TestCase):
+    def test_large_default_forecast_avoids_full_serialization(self):
+        setup = """
+        var Task={Status:{Completed:4,Dropped:5}},flattenedTasks=[];
+        for (var i=0;i<50;i++) flattenedTasks.push({id:{primaryKey:String(i)}, name:"test",
+          taskStatus:1, effectiveDueDate:new Date(0),get note(){throw Error("unused note");}});
+        """
+        data = self.run_js(setup, op="forecast", autoCompact=True, nowUtc="2026-01-01T00:00:00Z",
+                           horizonUtc="2026-01-02T00:00:00Z")
+        self.assertTrue(data["compact"])
+        self.assertEqual(len(data["overdue"]), 50)
+        self.assertEqual(set(data["overdue"][0]), {"id", "name", "effectiveDueDate", "effectiveDeferDate"})
+
+    def test_sparse_search_skips_status_and_private_notes(self):
+        setup = """
+        var flattenedTasks=[{name:'other',get taskStatus(){throw Error('unused status');},
+          get note(){throw Error('notes disabled');}}];
+        """
+        self.assertEqual(self.run_js(setup, op="search", query="missing")["total"], 0)
+        setup = """
+        var flattenedTasks=[{name:'other',completed:true,get note(){throw Error('inactive');}},
+          {id:{primaryKey:'hit'},name:'other',note:'needle',taskStatus:1}];
+        var Task={Status:{Available:1,Completed:2,Dropped:3}};
+        """
+        self.assertEqual(self.run_js(setup, op="search", query="needle", includeNotes=True)["total"], 1)
+
+    def test_stats_reads_computed_properties_once(self):
+        setup = """
+        var flattenedProjects=[], flattenedTags=[], inbox=[], flattenedFolders=[], Perspective={};
+        var Task={Status:{Overdue:2}}, reads=0, dates=0;
+        var flattenedTasks=[{get taskStatus(){if (++reads>1) throw Error('status'); return 2;},
+          get effectiveDueDate(){if (++dates>1) throw Error('date'); return new Date(0);}}];
+        """
+        self.assertEqual(self.run_js(setup, op="stats")["tasks"]["overdue"], 1)
+
     def test_forecast_effective_dates_and_continuation(self):
         setup = """
         var flattenedProjects=[], flattenedTags=[], inbox=[], flattenedFolders=[], Perspective={};

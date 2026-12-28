@@ -28,7 +28,7 @@ function extendedAction(payload, limits) {
     return false;
   }
   function commit() {
-    if (payload.op !== "apply_extended") return {ok:true, snapshot};
+    if (payload.op !== "apply_extended") return {ok:true, snapshot, item:item ? serialize(item,true) : null};
     // JSON key order can change when a client reserializes the preview.
     const original = payload.snapshot;
     if (!original || Object.keys(snapshot).length !== Object.keys(original).length ||

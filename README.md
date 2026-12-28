@@ -51,6 +51,11 @@ For MCP forecast and search, follow `nextOffset` until null: the byte budget
 can shorten a page. Large default forecasts return `compact: true` with IDs,
 names and effective dates. Specify `limit` for full records or fetch by ID.
 
+The MCP server reuses project, tag, folder and perspective lists for up to
+five seconds. An attempted mutation clears that server's cache. Edits made
+elsewhere can take up to five seconds to appear in lists. Point lookups,
+previews, write checks and reconciliation always use live data.
+
 ## Connect an MCP client
 
 Add a **stdio** server named `FocusCTL`. Use an absolute path rather than `~`.
